@@ -10,6 +10,7 @@
 #include "FilamentChanger.h"
 #include "ExtruderColors.h"
 #include "ExternalInterrupts.h"
+#include "Cutter.h"
 #include <src/module/motion.h> // motion.hotend_offset
 #if HAS_BED_PROBE
   #include <src/module/probe.h> // probe.offset (M851)
@@ -27,6 +28,9 @@
 constexpr float steps_per_unit[] = DEFAULT_AXIS_STEPS_PER_UNIT;
 
 static glm::vec3 extruder_color(const size_t i) { return ExtruderColors::color_of(i); }
+
+// Effectors placed from a hotend: a machine with no hotend (a laser or spindle) places its one tool like hotend 0
+constexpr size_t effector_hotends = HOTENDS > 0 ? HOTENDS : 1;
 
 // One simulated E stepper per EXTRUDER, except a MIXING_EXTRUDER, which is one extruder driving MIXING_STEPPERS steppers
 #if ENABLED(MIXING_EXTRUDER)
@@ -123,11 +127,12 @@ enum AxisIndex {
   COUNT
 };
 
-// Let the filament changer see the button axis and color the extrusion, then tell the visualisation
+// Let the filament changer see the button axis and color the extrusion, the cutter follow the tool, then tell the visualisation
 void KinematicSystem::notify_update() {
   FilamentChanger::observe(state.position - world_from_native);
   ExtruderColors::observe(e_stepper_mm);
   FilamentChanger::apply_colors(state);
+  Cutter::observe(state.position - world_from_native);   // Where the laser or spindle is cutting
   on_kinematic_update(state);
   ExternalInterrupts::sample();   // The move may have tripped an endstop or probe
 }
@@ -240,15 +245,17 @@ void KinematicSystem::collect_steppers() {
     steppers.push_back(add_component<StepperDriver>("StepperE7", E7_ENABLE_PIN, E7_DIR_PIN, E7_STEP_PIN, [this](){ this->kinematic_update(); }));
   #endif
   // One effector (nozzle) per extruder. A mixing extruder has many steppers but one nozzle.
-  for (size_t i = 0; i < EXTRUDERS; ++i) state.effector_position.push_back({});
+  for (size_t i = 0; i < effector_count; ++i) state.effector_position.push_back({});
 }
 
 // Filament pushed by each E stepper (mm), and from that the travel of each extruder (a mixing extruder's travel
 // is the sum of its steppers, since the mix proportions add up to the whole move).
 void KinematicSystem::collect_extruders() {
   e_stepper_mm.clear();
-  for (size_t i = 0; i < e_stepper_count; ++i)
-    e_stepper_mm.push_back(std::static_pointer_cast<StepperDriver>(steppers[AxisIndex::E0 + i])->steps() / steps_per_unit[3 + (i * distinct_e_factors)] * (((extruder_invert_dir[i] * 2) - 1) * -1.0));
+  #if SIM_E_STEPPERS > 0
+    for (size_t i = 0; i < e_stepper_count; ++i)
+      e_stepper_mm.push_back(std::static_pointer_cast<StepperDriver>(steppers[AxisIndex::E0 + i])->steps() / steps_per_unit[3 + (i * distinct_e_factors)] * (((extruder_invert_dir[i] * 2) - 1) * -1.0));
+  #endif
   extruder.clear();
   #if ENABLED(MIXING_EXTRUDER)
     double total = 0;
@@ -257,6 +264,7 @@ void KinematicSystem::collect_extruders() {
   #else
     extruder = e_stepper_mm;
   #endif
+  if (extruder.empty()) extruder.push_back(0.0);   // No extruder: the one tool never extrudes
 }
 
 CartesianKinematicSystem::CartesianKinematicSystem(std::function<void(kinematic_state&)> on_kinematic_update) : KinematicSystem(on_kinematic_update) {
@@ -320,7 +328,7 @@ void CartesianKinematicSystem::kinematic_update() {
     state.effector_position[i] = {carriage2, glm::vec4(base2 + yz, 0.0f) + glm::vec4(carriage2, extruder[i]), extruder_color(i)};
   }
 #else
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hardware_offset[0], 0.0f) + glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(carriage, extruder[i]), extruder_color(i)};
   }
 #endif
@@ -386,7 +394,7 @@ void CoreXYKinematicSystem::kinematic_update() {
 
   collect_extruders();
 
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hardware_offset[0], 0.0f) + glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(carriage, extruder[i]), extruder_color(i)};
   }
 
@@ -442,7 +450,7 @@ void CoreXZKinematicSystem::kinematic_update() {
 
   collect_extruders();
 
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hardware_offset[0], 0.0f) + glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(carriage, extruder[i]), extruder_color(i)};
   }
 
@@ -497,7 +505,7 @@ void CoreYZKinematicSystem::kinematic_update() {
 
   collect_extruders();
 
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hardware_offset[0], 0.0f) + glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(carriage, extruder[i]), extruder_color(i)};
   }
 
@@ -552,7 +560,7 @@ void CoreYXKinematicSystem::kinematic_update() {
 
   collect_extruders();
 
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hardware_offset[0], 0.0f) + glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(carriage, extruder[i]), extruder_color(i)};
   }
 
@@ -607,7 +615,7 @@ void CoreZXKinematicSystem::kinematic_update() {
 
   collect_extruders();
 
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hardware_offset[0], 0.0f) + glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(carriage, extruder[i]), extruder_color(i)};
   }
 
@@ -662,7 +670,7 @@ void CoreZYKinematicSystem::kinematic_update() {
 
   collect_extruders();
 
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hardware_offset[0], 0.0f) + glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(carriage, extruder[i]), extruder_color(i)};
   }
 
@@ -813,7 +821,7 @@ void DeltaKinematicSystem::kinematic_update() {
     state.effector_position[i] = {carriage, glm::vec4(cartesian_pos, extruder[i]), extruder_color(i)};
   }
 #else
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     state.effector_position[i] = {carriage, glm::vec4(hotend_offset_mm(i), 0.0f) + glm::vec4(cartesian_pos, extruder[i]), extruder_color(i)};
   }
 #endif
@@ -901,7 +909,7 @@ void ScaraKinematicSystem::kinematic_update() {
   // Every hotend is bolted to the forearm: its offset from T0 is in the forearm's frame (X to the right of the
   // arm's direction, Y toward its tip), so it turns with the arm. T0's tip is the arm's tool point.
   const float turn = t2 - 1.57079632679f, c = std::cos(turn), s = std::sin(turn);
-  for (size_t i = 0; i < HOTENDS; ++i) {
+  for (size_t i = 0; i < effector_hotends; ++i) {
     const glm::vec3 o = hotend_offset_mm(i) - hotend_offset_mm(0);
     const glm::vec3 tip { nozzle.x + o.x * c - o.y * s, nozzle.y + o.x * s + o.y * c, nozzle.z };
     state.effector_position[i] = {joint, glm::vec4(tip, extruder[i]), extruder_color(i)};

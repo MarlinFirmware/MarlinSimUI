@@ -135,6 +135,13 @@ public:
   // Bed probe drawn on the (X1) carriage at the M851 offset (HAS_BED_PROBE, not NOZZLE_AS_PROBE).
   // A 6mm cylinder with its tip at the trigger point; a stowed BLTouch rides probe_stow_raise higher.
   static bool has_probe();
+  // A laser accessory beside the hotend(s): a laser on a printer that keeps its hotend. It sits at the
+  // laser offset (a sim setting, Cutter::offset) on the X1 carriage, which is sized to hold it.
+  static bool has_laser_module();
+  static glm::vec3 live_laser_offset();              // GL offset of the laser point from the nozzle, now
+  // Laser accessory mount check, from the built geometry, once per build (see check_laser_mount)
+  struct LaserMount { bool checked = false, attached = false, clear = false, aligned = false; float contact = 0, clearance = 0; };
+  LaserMount laser_mount {};
   static glm::vec3 live_probe_offset();              // GL offset of the probe tip from the nozzle, now
   static constexpr float probe_radius = 3, probe_length = 36, probe_stow_raise = 7;
 
@@ -179,6 +186,8 @@ private:
   // turns: the probe is fixed to the SCARA forearm, so its M851 offset is in the forearm's frame (X to the right of the
   // arm's direction, Y toward its tip) and turns about the nozzle: it is the plain offset when the forearm points along +Y.
   void add_probe(std::function<glm::vec2(glm::vec2)> nearest, const float mount_lo, const float mount_hi, const bool reach_down = false, const bool turns = false);
+  void add_laser_module(std::function<glm::vec2(glm::vec2)> nearest, const float mount_lo, const float mount_hi, const bool turns);
+  void check_laser_mount();
   void x_travel(float& lo, float& hi) const;  // X range the nozzles can reach (IDEX: X1 min to the X2 endstop)
   // Carriage-local X extent of carriage c: its hotends plus 'margin' each side, and the probe on X1
   void carriage_span(const int c, const float margin, float& lo, float& hi) const;
@@ -202,6 +211,9 @@ private:
   float hotend_dim[max_hotends] { 1, 1, 1, 1, 1, 1, 1, 1 };
   glm::vec3 hotend_layout[max_hotends] {};  // hotend_offset(h) when the parts were built
   glm::vec3 probe_layout {};                // live_probe_offset() when the parts were built
+  glm::vec3 laser_layout {};                // live_laser_offset() when the parts were built
+  renderer::mesh_id_t laser_part = 0;       // The laser accessory body
+  std::vector<renderer::mesh_id_t> hot_parts;  // Heater blocks + nozzles
   int tool_pending = -1;                    // Toolchanger (magnetic): the tool whose pickup slide is under way: not yet on the carriage
   bool tool_seated = false;                 // Toolchanger: the carriage is mated with the dock of the tool it holds
 };

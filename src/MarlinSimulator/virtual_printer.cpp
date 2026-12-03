@@ -21,11 +21,22 @@
 #include "hardware/pwm_reader.h"
 #include "hardware/BLTouch.h"
 #include "hardware/Buzzer.h"
+#include "hardware/Cutter.h"
 
 #include "virtual_printer.h"
 #include "agent/json.h"
 
 #include <src/inc/MarlinConfig.h>
+
+#if HAS_CUTTER
+  #include <src/feature/spindle_laser_types.h>  // SPEED_POWER_MIN / MAX defaults
+#endif
+
+#if HAS_CUTTER || ENABLED(LASER_SYNCHRONOUS_M106_M107)
+  // A laser accessory beside a hotend starts just left of it: its 30mm body 3mm clear of the hotend's
+  // 22mm heatsink (11 + 3 + 15). The sim's laser offset setting moves it.
+  [[maybe_unused]] static const glm::vec3 laser_accessory_offset { -29.0f, 0.0f, 0.0f };
+#endif
 
 #if HAS_TFT_XPT2046 || HAS_TOUCH_XPT2046
   #include "paths.h"
@@ -390,7 +401,7 @@ void VirtualPrinter::build() {
     root->add_component<FilamentChanger>("Filament Changer", "Prusa MMU3", size_t(EXTRUDERS))->attach_mmu3(MMU_SERIAL_PORT);
   #elif HAS_PRUSA_MMU2 && defined(MMU_SERIAL_PORT)
     root->add_component<FilamentChanger>("Filament Changer", "Prusa MMU2", size_t(EXTRUDERS))->attach_mmu2(MMU_SERIAL_PORT);
-  #else
+  #elif EXTRUDERS
     // No changer: every extruder (or mixing stepper) has a color of its own to pick
     #if ENABLED(MIXING_EXTRUDER)
       root->add_component<ExtruderColors>("Extruder Colors", size_t(MIXING_STEPPERS), true);
@@ -460,6 +471,77 @@ void VirtualPrinter::build() {
 
   #ifdef FAN0_PIN
     root->add_component<PWMReader>("Fan0", FAN0_PIN);
+  #endif
+
+  #if !HAS_CUTTER && ENABLED(LASER_SYNCHRONOUS_M106_M107) && defined(FAN0_PIN)
+    {
+      // A laser on a fan header, driven by M106/M107. Marlin syncs every fan, and the host picks the laser's
+      // fan with M106 P<n>, so the laser fan is a sim setting: Fan0 (plain M106) to start. Only the PWM is
+      // seen (no enable or direction pin).
+      std::vector<pin_type> fans { FAN0_PIN };
+      #if PIN_EXISTS(FAN1)
+        fans.push_back(FAN1_PIN);
+      #endif
+      #if PIN_EXISTS(FAN2)
+        fans.push_back(FAN2_PIN);
+      #endif
+      #if PIN_EXISTS(FAN3)
+        fans.push_back(FAN3_PIN);
+      #endif
+      Cutter::Pins fan_laser;
+      fan_laser.pwm = FAN0_PIN;
+      auto laser = root->add_component<Cutter>("Fan Laser", Cutter::LASER, fan_laser, std::vector<Cutter::Aux>{}, 100.0f, 0.0f, "%", "FAN");
+      laser->set_fan_pins(fans, 0);
+      #if HOTENDS
+        laser->set_offset(laser_accessory_offset);
+      #endif
+    }
+  #endif
+
+  #if HAS_CUTTER
+    {
+      // The laser or spindle, read from its enable, PWM and direction pins as Marlin drives them
+      Cutter::Pins cutter_pins;
+      #if PIN_EXISTS(SPINDLE_LASER_ENA)
+        cutter_pins.ena = SPINDLE_LASER_ENA_PIN;
+        cutter_pins.ena_active = SPINDLE_LASER_ACTIVE_STATE;
+      #endif
+      #if ENABLED(SPINDLE_LASER_USE_PWM)
+        cutter_pins.pwm = SPINDLE_LASER_PWM_PIN;
+        cutter_pins.pwm_invert = SPINDLE_LASER_PWM_INVERT;
+      #endif
+      #if ENABLED(SPINDLE_CHANGE_DIR)
+        cutter_pins.dir = SPINDLE_DIR_PIN;
+        cutter_pins.dir_reverse = SPINDLE_INVERT_DIR;   // Marlin writes (reverse == SPINDLE_INVERT_DIR)
+      #endif
+      std::vector<Cutter::Aux> cutter_aux;
+      #if ENABLED(AIR_ASSIST)
+        cutter_aux.push_back({ "Air Assist", AIR_ASSIST_PIN, AIR_ASSIST_ACTIVE });
+      #endif
+      #if ENABLED(AIR_EVACUATION)
+        cutter_aux.push_back({ "Air Evacuation", AIR_EVACUATION_PIN, AIR_EVACUATION_ACTIVE });
+      #endif
+      #if ENABLED(COOLANT_MIST)
+        cutter_aux.push_back({ "Coolant Mist", COOLANT_MIST_PIN, !(COOLANT_MIST_INVERT) });
+      #endif
+      #if ENABLED(COOLANT_FLOOD)
+        cutter_aux.push_back({ "Coolant Flood", COOLANT_FLOOD_PIN, !(COOLANT_FLOOD_INVERT) });
+      #endif
+      // The configured power range (laser: percent, spindle: RPM). With CUTTER_POWER_RELATIVE the PWM
+      // spans SPEED_POWER_MIN..MAX, otherwise 0..MAX, as in SpindleLaser::power_floor.
+      constexpr float cutter_floor = TERN(CUTTER_POWER_RELATIVE, SPEED_POWER_MIN, 0);
+      const char * const power_unit = CUTTER_UNIT_IS(PERCENT) ? "PERCENT" : CUTTER_UNIT_IS(RPM) ? "RPM" : "PWM255";
+      #if ENABLED(LASER_FEATURE)
+        auto laser = root->add_component<Cutter>("Laser", Cutter::LASER, cutter_pins, cutter_aux, float(SPEED_POWER_MAX), cutter_floor, "%", power_unit);
+        #if HOTENDS
+          laser->set_offset(laser_accessory_offset);
+        #else
+          UNUSED(laser);
+        #endif
+      #else
+        root->add_component<Cutter>("Spindle", Cutter::SPINDLE, cutter_pins, cutter_aux, float(SPEED_POWER_MAX), cutter_floor, " RPM", power_unit);
+      #endif
+    }
   #endif
 
   #ifdef Z_PROBE_SERVO_NR

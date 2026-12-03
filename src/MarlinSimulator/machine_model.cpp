@@ -19,6 +19,7 @@
 #endif
 
 #include "hardware/KinematicSystem.h" // hotend_offset_mm
+#include "hardware/Cutter.h"          // The laser accessory's offset
 #include "scara_frame.h"
 
 #undef abs
@@ -141,13 +142,28 @@ static void add_ribbon(VertexBuffer& buf, const glm::vec3 a, const glm::vec3 b, 
   add_quad(buf, a - x, a + x, b + x, b - x, -n, col);
 }
 
+// A machine with a laser or spindle and no hotend (a laser engraver or CNC router) carries the cutter
+// in place of a hotend. A laser module is drawn here. A spindle's body and tool are drawn by the
+// visualisation, because the tool length (which sets where the body is) is a sim setting.
+#if HOTENDS == 0 && HAS_CUTTER
+  #define CUTTER_HEAD 1
+#endif
+
 // Hotend parts. The hot end (nozzle and heater block, tip at the origin) is its own mesh
 // so it can be tinted by temperature; the cold end (heat break and heatsink, over a tip
 // at 'at') is part of the carriage.
 static void add_hotend_hot(VertexBuffer& buf) {
-  add_cylinder(buf, {0, 0, 0}, {0, 3, 0}, 1.5f, color::brass, 12);
-  add_cylinder(buf, {0, 3, 0}, {0, 6, 0}, 4.0f, color::brass, 6);
-  add_box(buf, {-8, 6, -6}, {12, 17, 6}, color::heater);
+  #if CUTTER_HEAD
+    // Laser module: the lens tube over the laser point, the module body and its heatsink fins
+    add_cylinder(buf, {0, 0, 0}, {0, 8, 0}, 5.0f, color::dark, 16);
+    add_box(buf, {-15, 8, -15}, {15, 38, 15}, color::dark);
+    for (int i = 0; i < 4; ++i)
+      add_box(buf, {-16.0f, 39.0f + i * 2.0f, -16.0f}, {16.0f, 40.0f + i * 2.0f, 16.0f}, color::frame);
+  #else
+    add_cylinder(buf, {0, 0, 0}, {0, 3, 0}, 1.5f, color::brass, 12);
+    add_cylinder(buf, {0, 3, 0}, {0, 6, 0}, 4.0f, color::brass, 6);
+    add_box(buf, {-8, 6, -6}, {12, 17, 6}, color::heater);
+  #endif
 }
 constexpr float hotend_cold_top = 46;   // Height of the top of a hotend's cold end above its nozzle tip
 static void add_hotend_cold(VertexBuffer& buf, const glm::vec3 at) {
@@ -233,11 +249,28 @@ glm::vec3 MachineModel::live_probe_offset() {
   #endif
 }
 
+// Laser accessory: a laser module beside the hotend, at the laser offset from the nozzle.
+// The body is a square block (a typical diode module with its heatsink), square to the carriage,
+// over a lens tube whose tip is the laser point.
+constexpr float laser_module_half = 15.0f,   // 30 x 30 mm body
+                laser_module_lo = 10.0f,     // Body bottom above the laser point (the lens tube is below)
+                laser_module_hi = 46.0f,     // Body top: level with a hotend's cold end
+                laser_lens_r = 5.0f;
+
+bool MachineModel::has_laser_module() { return HOTENDS > 0 && Cutter::present() && Cutter::is_laser(); }
+
+glm::vec3 MachineModel::live_laser_offset() {
+  if (!has_laser_module()) return {};
+  const glm::vec3 o = Cutter::offset();
+  return { o.x, o.z, -o.y };
+}
+
 // The parts are built for the offsets at build time. When M218, M851, M501 or the LCD
 // changes an offset the model must be rebuilt (Visualisation::update checks each frame).
 bool MachineModel::layout_changed() const {
   for (int h = 1; h < hotend_count(); ++h)
     if (live_hotend_offset(h) != hotend_layout[h]) return true;
+  if (has_laser_module() && live_laser_offset() != laser_layout) return true;
   return has_probe() && live_probe_offset() != probe_layout;
 }
 
@@ -251,6 +284,14 @@ void MachineModel::hotend_extent(glm::vec3& lo, glm::vec3& hi, const int carriag
     lo = first ? o : glm::min(lo, o);
     hi = first ? o : glm::max(hi, o);
     first = false;
+  }
+  // The laser accessory rides the X1 carriage: the carriage and its nozzle holder are sized to take it in,
+  // as for another hotend. Its body is wider than a hotend's heatsink, so the extent covers the body's sides.
+  if (carriage <= 0 && has_laser_module()) {
+    const float grow = laser_module_half - 11.0f;   // A hotend's heatsink is 11mm in radius
+    const glm::vec3 l = laser_layout;
+    lo = glm::min(lo, glm::vec3(l.x - grow, l.y, l.z - grow));
+    hi = glm::max(hi, glm::vec3(l.x + grow, l.y, l.z + grow));
   }
 }
 
@@ -466,6 +507,7 @@ renderer::mesh_id_t MachineModel::add_part(Geometry geometry, Animate animate, c
 
 // Every hotend's cold end (heat break + heatsink) on one carriage, baked into that carriage / effector part
 void MachineModel::add_cold_ends(VertexBuffer& b, const int carriage) const {
+  if (ENABLED(CUTTER_HEAD)) return;   // A laser module or spindle, not a hotend
   for (int h = 0; h < hotend_count(); ++h)
     if (carriage_of(h) == carriage) add_hotend_cold(b, hotend_offset(h));
 }
@@ -473,6 +515,7 @@ void MachineModel::add_cold_ends(VertexBuffer& b, const int carriage) const {
 // One heater block + nozzle per hotend, each following its carriage's nozzle at its offset.
 // Each has its own tint and glow uniforms, updated per frame by set_hotend_look().
 void MachineModel::add_hot_parts(const bool turns) {
+  if (ENABLED(CUTTER_HEAD) && DISABLED(LASER_FEATURE)) return;   // The spindle is drawn by the visualisation
   for (int h = 0; h < hotend_count(); ++h) {
     const glm::vec3 offset = hotend_offset(h);
     const bool on_x2 = carriage_of(h) == 1;
@@ -486,6 +529,7 @@ void MachineModel::add_hot_parts(const bool turns) {
     mesh->m_shader_instance->set_uniform("u_tint", &hotend_tint[h]);
     mesh->m_shader_instance->set_uniform("u_glow", &hotend_glow[h]);
     mesh->m_shader_instance->set_uniform("u_dim", &hotend_dim[h]);
+    hot_parts.push_back(id);
   }
 }
 
@@ -496,7 +540,105 @@ void MachineModel::add_hot_parts(const bool turns) {
 // local XZ) and holding the bracket within the carriage's height range [mount_lo, mount_hi].
 // A stowed BLTouch pulls its body probe_stow_raise up into the bracket.
 //
+// The laser accessory: lens tube and body at the laser offset, with a bracket from the body to the
+// carriage's nearest point at the height of the body's top (within [mount_lo, mount_hi]). The body is
+// square to the carriage: it follows the carriage's turn (SCARA forearm, belt tilt) like the probe.
+void MachineModel::add_laser_module(std::function<glm::vec2(glm::vec2)> nearest, const float mount_lo, const float mount_hi, const bool turns) {
+  if (!has_laser_module()) return;
+  const glm::vec3 tip = laser_layout;
+  laser_part = add_part([=](VertexBuffer& b) {
+    add_cylinder(b, tip, tip + glm::vec3(0, laser_module_lo, 0), laser_lens_r, color::dark, 16);
+    add_box(b, tip + glm::vec3(-laser_module_half, laser_module_lo, -laser_module_half),
+               tip + glm::vec3( laser_module_half, laser_module_hi, laser_module_half), color::dark);
+    // Bracket: from the body's side to the carriage, 6mm thick, at the body's top
+    const glm::vec2 p { tip.x, tip.z }, c = nearest(p);
+    const float by = std::clamp(tip.y + laser_module_hi - 6, mount_lo, std::max(mount_lo, mount_hi - 6));
+    const glm::vec2 lo = glm::min(p, c) - 5.0f, hi = glm::max(p, c) + 5.0f;
+    add_box(b, {lo.x, by, lo.y}, {hi.x, by + 6, hi.y}, color::printed);
+  }, [=](renderer::Mesh& m, const MachinePose& p) { move_to(m, p.nozzle_world); turn_with_arm(m, p, turns); }, false);
+}
+
+//
+// Laser accessory mount check, from the geometry as built (not the view): every triangle of the parts that
+// move with the module (same position: the carriage, the hotends) is sampled and measured against the
+// module body's box with a signed distance (negative inside).
+//   attached: a carriage part reaches into the body (distance <= 0.01mm) and spans its width and depth
+//   clear:    no hotend part (heater block, nozzle, heatsink) comes within 1mm of it
+//   aligned:  the module turns with the carriage part that holds it
+// Logged once per build: "Laser mount: ...".
+//
+void MachineModel::check_laser_mount() {
+  laser_mount.checked = true;
+  auto module = renderer::get_mesh_by_id(laser_part);
+  if (!module) return;
+  const glm::vec3 center = laser_layout + glm::vec3(0, (laser_module_lo + laser_module_hi) * 0.5f, 0),
+                  half { laser_module_half, (laser_module_hi - laser_module_lo) * 0.5f, laser_module_half };
+  auto sdf = [&](const glm::vec3 q) {
+    const glm::vec3 d = glm::abs(q - center) - half;
+    return glm::length(glm::max(d, glm::vec3(0))) + std::min(std::max(d.x, std::max(d.y, d.z)), 0.0f);
+  };
+  // Least distance from the body to a part's surface, sampling each triangle on a 12 x 12 barycentric grid
+  auto nearest = [&](renderer::Mesh& m) {
+    float best = 1e9f;
+    for (auto& buf : m.buffer_vector<renderer::vertex_data_t>()) {
+      auto const& v = buf->cdata();
+      for (size_t i = 0; i + 2 < v.size(); i += 3) {
+        constexpr int n = 12;
+        for (int a = 0; a <= n; ++a)
+          for (int b = 0; a + b <= n; ++b) {
+            const float u = float(a) / n, w = float(b) / n;
+            best = std::min(best, sdf(v[i].position * (1 - u - w) + v[i + 1].position * u + v[i + 2].position * w));
+          }
+      }
+    }
+    return best;
+  };
+  float contact = 1e9f, clearance = 1e9f;
+  bool aligned = false, held = false;
+  // Turn as a matrix: a default (all-zero) quaternion and the identity draw the same
+  auto same_turn = [](const glm::quat a, const glm::quat b) {
+    const glm::mat3 d = glm::mat3_cast(a) - glm::mat3_cast(b);
+    return glm::length(d[0]) + glm::length(d[1]) + glm::length(d[2]) < 1e-4f;
+  };
+  for (auto& part : parts) {
+    if (part.mesh == laser_part) continue;
+    auto m = renderer::get_mesh_by_id(part.mesh);
+    if (!m || m->m_position != module->m_position) continue;   // Not moving with the module
+    const bool hot = std::find(hot_parts.begin(), hot_parts.end(), part.mesh) != hot_parts.end();
+    const float d = nearest(*m);
+    if (hot) { clearance = std::min(clearance, d); continue; }
+    if (d < contact) {
+      contact = d;
+      aligned = same_turn(m->m_rotation, module->m_rotation);
+      // Held: the carriage part spans the body's whole width (X) and depth (Z)
+      glm::vec3 lo(1e9f), hi(-1e9f);
+      for (auto& buf : m->buffer_vector<renderer::vertex_data_t>())
+        for (auto const& v : buf->cdata()) { lo = glm::min(lo, v.position); hi = glm::max(hi, v.position); }
+      held = lo.x <= center.x - half.x && hi.x >= center.x + half.x && lo.z <= center.z - half.z && hi.z >= center.z + half.z;
+    }
+  }
+  // The hotends' heatsinks are part of the carriage mesh: measure them as the 11mm-radius cylinders they are,
+  // from the hotend axis to the nearest point of the body's footprint
+  for (int h = 0; h < hotend_count(); ++h) {
+    if (carriage_of(h) != 0) continue;
+    const glm::vec3 a = hotend_offset(h);
+    const glm::vec2 q = glm::clamp(glm::vec2(a.x, a.z), glm::vec2(center.x - half.x, center.z - half.z), glm::vec2(center.x + half.x, center.z + half.z));
+    clearance = std::min(clearance, glm::length(glm::vec2(a.x, a.z) - q) - 11.0f);
+  }
+  laser_mount.contact = contact;
+  laser_mount.clearance = clearance;
+  laser_mount.attached = contact <= 0.01f && held;
+  laser_mount.clear = clearance >= 1.0f;
+  laser_mount.aligned = aligned;
+  const glm::vec3 o = Cutter::offset();
+  printf("Laser mount: offset X%.1f Y%.1f Z%.1f, carriage %.2fmm, %s (%s), hotend clearance %.2fmm (%s), %s\n",
+    o.x, o.y, o.z, contact, held ? "spans the body" : "SHORT OF THE BODY", laser_mount.attached ? "attached" : "NOT ATTACHED",
+    clearance, laser_mount.clear ? "clear" : "COLLIDES", aligned ? "square to the carriage" : "NOT SQUARE TO THE CARRIAGE");
+  fflush(stdout);
+}
+
 void MachineModel::add_probe(std::function<glm::vec2(glm::vec2)> nearest, const float mount_lo, const float mount_hi, const bool reach_down, const bool turns) {
+  add_laser_module(nearest, mount_lo, mount_hi, turns);   // The laser accessory hangs from the same carriage
   if (!has_probe()) return;
   const glm::vec3 tip = probe_layout;
   const float top = tip.y + probe_length;                        // Body top when deployed; stowed, it rises through the bracket
@@ -526,6 +668,10 @@ void MachineModel::build(const MachineType new_type, std::shared_ptr<renderer::S
   program = shader;
   for (int h = 0; h < max_hotends; ++h) hotend_layout[h] = live_hotend_offset(h);
   probe_layout = live_probe_offset();
+  laser_layout = live_laser_offset();
+  laser_part = 0;
+  hot_parts.clear();
+  laser_mount = {};
   bounds_min = glm::vec3(0, 0, -bed_y);
   bounds_max = glm::vec3(bed_x, bed_z, 0);
   switch (type) {
@@ -602,6 +748,7 @@ void MachineModel::update(const MachinePose& p) {
     if (mesh->m_position != old_pos || mesh->m_scale != old_scale || mesh->m_rotation != old_rot)
       mesh->m_transform_dirty = true;
   }
+  if (laser_part && !laser_mount.checked) check_laser_mount();
 }
 
 //

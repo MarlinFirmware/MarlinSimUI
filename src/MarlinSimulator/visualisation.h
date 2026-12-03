@@ -167,6 +167,16 @@ public:
   std::mutex extrusion_mutex {};
 
   void set_head_position(size_t hotend_index, extruder_state& position);
+  void extend_trail(Extrusion& trail, const glm::vec4 position, const glm::vec3 color);
+
+  // Laser / spindle: the sheet of material on the bed, the marks cut into its surface (engraving, or a
+  // spindle cutting part way through), the cuts that go right through, and the beam or tool at the head
+  Extrusion cut_trail {}, through_trail {};
+  float mark_width = 0.2f, mark_thickness = 0.08f, through_width = 0.2f, through_thickness = 4.1f;
+  renderer::mesh_id_t m_cutter_mesh = 0, m_sheet_mesh = 0, m_spindle_mesh = 0, m_collet_mesh = 0;
+  glm::vec4 cutter_tint {}, sheet_tint {};
+  float cutter_glow = 0, no_glow = 0;
+  uint64_t dwell_seen = 0;   // The last laser dwell drawn as a spot
   bool points_are_collinear(const glm::vec3 a, const glm::vec3 b, const glm::vec3 c, double const threshold) const;
 
   CameraMode camera_mode = CAMERA_TURNTABLE;
