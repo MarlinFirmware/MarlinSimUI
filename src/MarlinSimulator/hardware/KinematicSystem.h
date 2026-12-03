@@ -21,6 +21,9 @@ struct kinematic_state {
   glm::vec3 position {};
 };
 
+// One effector (tool tip) per extruder. A machine with no extruder (a laser engraver or CNC router) still has its one tool.
+constexpr size_t effector_count = EXTRUDERS > 0 ? EXTRUDERS : 1;
+
 // Nozzle offset of hotend h in Marlin XYZ mm (motion.hotend_offset, so M218 / EEPROM apply)
 glm::vec3 hotend_offset_mm(const size_t h);
 

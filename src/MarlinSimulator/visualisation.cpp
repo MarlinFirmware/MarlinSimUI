@@ -21,6 +21,7 @@
 #include <src/module/temperature.h> // Heater targets, which set the full-pink point
 
 #include "hardware/Heater.h"
+#include "hardware/Cutter.h"
 #include "thermal_fault_blink.h"
 #if ENABLED(BLTOUCH)
   #include "hardware/print_bed.h"
@@ -45,7 +46,7 @@ Visualisation::Visualisation(VirtualPrinter& virtual_printer) : virtual_printer(
   //
   // Initialise extrusion containers
   //
-  for (int i = 0; i < EXTRUDERS; ++i) {
+  for (size_t i = 0; i < effector_count; ++i) {
     extrusion.push_back({});
   }
 
@@ -85,6 +86,58 @@ static glm::vec4 trail_position(const MachineType type, const glm::vec4 sim) {
     return { world.x, world.y, world.z - sim.z, sim.w };
   }
   return { sim.x, sim.z, sim.y * -1.0, sim.w };
+}
+
+// Cut marks: the color of a cut by how deep it goes into the sheet. Light tan (a scorch) through brown to
+// black (charred deep), on a log scale so a light engraving and a deep one are easy to tell apart.
+static glm::vec3 burn_color(const float depth, const float thickness) {
+  constexpr float shallow = 0.01f;   // mm: the lightest mark
+  const float f = glm::clamp(std::log(std::max(depth, shallow) / shallow) / std::log(std::max(thickness, 2 * shallow) / shallow), 0.0f, 1.0f);
+  const glm::vec3 tan { 0.86f, 0.74f, 0.55f }, brown { 0.45f, 0.27f, 0.13f }, black { 0.08f, 0.06f, 0.05f };
+  return f < 0.6f ? glm::mix(tan, brown, f / 0.6f) : glm::mix(brown, black, (f - 0.6f) / 0.4f);
+}
+
+// A cut that goes right through the sheet is an open slot: drawn the dark gray of the bed seen through it
+static constexpr glm::vec3 through_color { 0.45f, 0.46f, 0.48f };
+
+// A unit box (0..1 in X and Y, 0..-1 in Z, so a scale maps Marlin X, Z, Y) with face normals, for the lit shader
+static void add_unit_box(renderer::Buffer<renderer::vertex_data_t>& b, const glm::vec4 top, const glm::vec4 side) {
+  const glm::vec3 c[8] = { {0,0,0}, {1,0,0}, {1,0,-1}, {0,0,-1}, {0,1,0}, {1,1,0}, {1,1,-1}, {0,1,-1} };
+  struct Face { int a, b, c, d; glm::vec3 n; bool top; };
+  const Face faces[6] = { {4,5,6,7,{0,1,0},true}, {3,2,1,0,{0,-1,0},false}, {0,1,5,4,{0,0,1},false},
+                          {1,2,6,5,{1,0,0},false}, {2,3,7,6,{0,0,-1},false}, {3,0,4,7,{-1,0,0},false} };
+  for (auto const& f : faces)
+    for (const int i : { f.a, f.b, f.c, f.a, f.c, f.d })
+      b.data().push_back(renderer::vertex_data_t{ c[i], f.n, f.top ? top : side });
+}
+
+// A unit cylinder (radius 0.5, Y 0..1) with smooth side normals and flat caps
+static void add_unit_cylinder(renderer::Buffer<renderer::vertex_data_t>& b, const glm::vec4 color) {
+  constexpr int sides = 24;
+  for (int i = 0; i < sides; ++i) {
+    const float a0 = glm::two_pi<float>() * i / sides, a1 = glm::two_pi<float>() * (i + 1) / sides;
+    const glm::vec3 n0 { std::cos(a0), 0, std::sin(a0) }, n1 { std::cos(a1), 0, std::sin(a1) };
+    const glm::vec3 p0 = n0 * 0.5f, p1 = n1 * 0.5f, up { 0, 1, 0 };
+    for (auto const& v : { renderer::vertex_data_t{ p0, n0, color }, { p1 + up, n1, color }, { p1, n1, color },
+                           { p0, n0, color }, { p0 + up, n0, color }, { p1 + up, n1, color },
+                           { up, up, color }, { p1 + up, up, color }, { p0 + up, up, color },
+                           { {0,0,0}, -up, color }, { p0, -up, color }, { p1, -up, color } })
+      b.data().push_back(v);
+  }
+}
+
+// A lit mesh tinted from a member, for the cutter and the sheet
+static renderer::mesh_id_t make_lit_mesh(std::shared_ptr<renderer::ShaderProgram> program,
+                                         std::shared_ptr<renderer::Buffer<renderer::vertex_data_t>> buffer, glm::vec4* tint, float* glow, float* dim) {
+  const auto id = renderer::create_mesh();
+  auto mesh = renderer::get_mesh_by_id(id);
+  mesh->buffer_vector<renderer::vertex_data_t>().push_back(buffer);
+  mesh->set_shader_program(program);
+  mesh->m_shader_instance->set_uniform("u_model", &mesh->m_transform);
+  mesh->m_shader_instance->set_uniform("u_tint", tint);
+  mesh->m_shader_instance->set_uniform("u_glow", glow);
+  mesh->m_shader_instance->set_uniform("u_dim", dim);
+  return id;
 }
 
 void Visualisation::create() {
@@ -133,7 +186,7 @@ void Visualisation::create() {
   //
   // Build the extruder “head” meshes
   //
-  if (EXTRUDERS > 0) {
+  {
     auto mesh = renderer::create_mesh();
     auto buffer = renderer::Buffer<renderer::vertex_data_t>::create();
 
@@ -160,7 +213,7 @@ void Visualisation::create() {
     renderer::get_mesh_by_id(mesh)->buffer_vector<renderer::vertex_data_t>().push_back(buffer);
 
     m_extruder_mesh.push_back(mesh);
-    for (int i = 1; i < EXTRUDERS; ++i) {
+    for (size_t i = 1; i < effector_count; ++i) {
       m_extruder_mesh.push_back(mesh);
     }
   }
@@ -171,6 +224,31 @@ void Visualisation::create() {
     mesh_object->m_shader_instance->set_uniform("u_tint", &no_tint); // Uniforms are per program; don't inherit the bed tint
     mesh_object->m_shader_instance->set_uniform("u_dim", &no_dim);   // ...or the bed's fault blink
     mesh_object->m_scale = effector_scale;
+  }
+
+  //
+  // Laser / spindle: the beam or tool (a unit cylinder sized every frame) and the sheet of work on the bed
+  //
+  if (Cutter::present()) {
+    auto tool = renderer::Buffer<renderer::vertex_data_t>::create();
+    add_unit_cylinder(*tool, { 1.0f, 1.0f, 1.0f, 1.0f });
+    m_cutter_mesh = make_lit_mesh(lit_program, tool, &cutter_tint, &cutter_glow, &no_dim);
+    renderer::get_mesh_by_id(m_cutter_mesh)->m_visible = false;
+
+    // White MDF: a bright top and slightly darker edges. The margin leaves the bed showing around it.
+    auto sheet = renderer::Buffer<renderer::vertex_data_t>::create();
+    add_unit_box(*sheet, { 0.96f, 0.95f, 0.92f, 1.0f }, { 0.80f, 0.77f, 0.70f, 1.0f });
+    m_sheet_mesh = make_lit_mesh(lit_program, sheet, &sheet_tint, &no_glow, &no_dim);
+
+    // Spindle: the motor and the collet nut that holds the tool, above the tool
+    if (!Cutter::is_laser()) {
+      auto body = renderer::Buffer<renderer::vertex_data_t>::create();
+      add_unit_cylinder(*body, { 0.25f, 0.26f, 0.28f, 1.0f });
+      m_spindle_mesh = make_lit_mesh(lit_program, body, &no_tint, &no_glow, &no_dim);
+      auto collet = renderer::Buffer<renderer::vertex_data_t>::create();
+      add_unit_cylinder(*collet, { 0.78f, 0.80f, 0.82f, 1.0f });
+      m_collet_mesh = make_lit_mesh(lit_program, collet, &no_tint, &no_glow, &no_dim);
+    }
   }
 
   //
@@ -501,6 +579,98 @@ void Visualisation::update() {
     mesh_id ++;
   }
 
+  if (Cutter::present()) {
+    float thickness = 0;
+    const bool sheet = Cutter::sheet(thickness);
+    const bool laser = Cutter::is_laser();
+    const float diameter = Cutter::tool_diameter();
+
+    // Mark and through-cut widths follow the tool (the whole trail takes a new width). A laser's kerf
+    // (0.2mm) is too fine to see the color of from any distance, so it's drawn at least 0.5mm wide.
+    mark_width = through_width = laser ? std::max(diameter, 0.5f) : diameter;
+    mark_thickness = laser ? 0.08f : 0.1f;
+    through_thickness = (sheet ? thickness : 0.0f) + 0.1f;
+
+    // Both trails ride on the bed like the extrusion
+    auto ride = [&](Extrusion& trail, float* width, float* thick) {
+      if (trail.should_clear) {
+        draw_list_update = true;
+        trail.should_clear = false;
+        if (trail.mesh) renderer::destroy_mesh(trail.mesh);
+        trail.mesh = renderer::create_mesh();
+        auto m = renderer::get_mesh_by_id(trail.mesh);
+        m->set_shader_program(extrusion_program);
+        m->m_shader_instance->set_uniform("u_layer_thickness", thick);
+        m->m_shader_instance->set_uniform("u_layer_width", width);
+        m->m_shader_instance->set_uniform("u_layer_normal", &extrude_layer_normal);
+        m->m_shader_instance->set_uniform("u_view_position", &camera.position);
+      }
+      if (auto m = renderer::get_mesh_by_id(trail.mesh)) {
+        m->m_visible = cut_trail.is_visible;
+        if (m->m_position != pose.bed_offset) {
+          m->m_position = pose.bed_offset;
+          m->m_transform_dirty = true;
+        }
+      }
+    };
+    ride(cut_trail, &mark_width, &mark_thickness);
+    ride(through_trail, &through_width, &through_thickness);
+
+    // The sheet: inset 10mm from the bed edges
+    if (auto m = renderer::get_mesh_by_id(m_sheet_mesh)) {
+      constexpr float inset = 10.0f;
+      const glm::vec3 pos = glm::vec3(inset, 0.0f, -inset) + pose.bed_offset,
+                      scale { build_plate_dimension.x - 2 * inset, std::max(thickness, 0.01f), build_plate_dimension.y - 2 * inset };
+      m->m_visible = sheet && machine.type != MACHINE_BELT && machine.type != MACHINE_DELTA;
+      if (m->m_position != pos || m->m_scale != scale) {
+        m->m_position = pos;
+        m->m_scale = scale;
+        m->m_transform_dirty = true;
+      }
+    }
+
+    // Laser: a thin red beam from the head down to the work, brighter with power, shown while firing.
+    // Spindle: the tool, its diameter and length from the sim settings, a little brighter while it turns.
+    if (auto m = renderer::get_mesh_by_id(m_cutter_mesh)) {
+      const float level = Cutter::level();
+      const glm::vec3 tip = pose.nozzle_world;
+      glm::vec3 pos, scale;
+      if (laser) {
+        // From the laser point (the nozzle, or the laser's offset from it) down to the work
+        const glm::vec3 o = Cutter::offset(), from = tip + glm::vec3(o.x, o.z, -o.y);
+        const float surface = Cutter::work_surface() + pose.bed_offset.y;
+        pos = { from.x, surface, from.z };
+        scale = { 0.3f, std::max(0.0f, from.y - surface), 0.3f };
+        cutter_tint = glm::vec4(glm::mix(glm::vec3(0.55f, 0.0f, 0.0f), glm::vec3(1.0f, 0.1f, 0.05f), level), 1.0f);
+        cutter_glow = 1.0f;
+        m->m_visible = level > 0 && machine.type != MACHINE_BELT;   // The beam is drawn straight down
+      }
+      else {
+        pos = tip;
+        scale = { diameter, Cutter::tool_length(), diameter };
+        // Collet nut (20mm, 12mm tall) and motor (52mm, 70mm tall) over the tool
+        const float top = tip.y + Cutter::tool_length();
+        auto place = [&](const renderer::mesh_id_t id, const float y, const float dia, const float h) {
+          if (auto part = renderer::get_mesh_by_id(id)) {
+            const glm::vec3 p { tip.x, y, tip.z }, sc { dia, h, dia };
+            part->m_visible = machine.type != MACHINE_BELT;
+            if (part->m_position != p || part->m_scale != sc) { part->m_position = p; part->m_scale = sc; part->m_transform_dirty = true; }
+          }
+        };
+        place(m_collet_mesh, top, 20.0f, 12.0f);
+        place(m_spindle_mesh, top + 12.0f, 52.0f, 70.0f);
+        cutter_tint = glm::vec4(glm::mix(glm::vec3(0.62f, 0.64f, 0.68f), glm::vec3(0.85f, 0.90f, 0.98f), level), 1.0f);
+        cutter_glow = 0.3f * level;
+        m->m_visible = machine.type != MACHINE_BELT;
+      }
+      if (m->m_position != pos || m->m_scale != scale) {
+        m->m_position = pos;
+        m->m_scale = scale;
+        m->m_transform_dirty = true;
+      }
+    }
+  }
+
   if (render_list_dirty) {
     draw_list_update = true;
     render_list_dirty = false;
@@ -516,6 +686,12 @@ void Visualisation::update() {
     for (auto& ext : extrusion) {
       renderer::render_mesh(ext.mesh);
     }
+    if (m_sheet_mesh) renderer::render_mesh(m_sheet_mesh);
+    if (cut_trail.mesh) renderer::render_mesh(cut_trail.mesh);
+    if (through_trail.mesh) renderer::render_mesh(through_trail.mesh);
+    if (m_cutter_mesh) renderer::render_mesh(m_cutter_mesh);
+    if (m_collet_mesh) renderer::render_mesh(m_collet_mesh);
+    if (m_spindle_mesh) renderer::render_mesh(m_spindle_mesh);
     renderer::render_list_is_ready();
   }
 
@@ -591,11 +767,6 @@ void Visualisation::set_head_position(size_t hotend_index, extruder_state& state
   const glm::vec4 position = trail_position(machine.type, sim_pos);        // Where the trail is drawn (belt: in the belt's frame)
   std::scoped_lock extrusion_lock(extrusion_mutex);
   auto& extruder = extrusion[hotend_index];
-  glm::vec3 extrude_color = state.color;
-
-  auto active_mesh = renderer::get_mesh_by_id(extruder.mesh);
-  if (!active_mesh) return;
-  auto active_buffer = active_mesh->buffer<renderer::vertex_data_t>();
 
   if (raw != extruder.position) {
 
@@ -609,52 +780,106 @@ void Visualisation::set_head_position(size_t hotend_index, extruder_state& state
       extruder.last_extrusion_check = position;
     }
 
-    if (active_buffer != nullptr && active_buffer->size() > 1 && active_buffer->size() < renderer::MAX_BUFFER_SIZE) {
-
-      if (glm::length(glm::vec3(position) - glm::vec3(extruder.last_position)) > m_config.extrusion_segment_minimum_length) { // smooth out the path so the model renders with less geometry, rendering each individual step hurts the fps
-        // A color is stored per vertex and blends between vertices, so a straight run whose color keeps changing (a mixing
-        // extruder following a gradient) needs a new vertex each time the color has moved a visible amount
-        const glm::vec4& last_color = active_buffer->cdata().end()[-2].color;
-        const bool color_moved = extruder.extruding && glm::length(extrude_color - glm::vec3(last_color)) > 0.08f;
-        if ((points_are_collinear(position, active_buffer->cdata().end()[-3].position, active_buffer->cdata().end()[-2].position, m_config.extrusion_segment_collinearity_max_deviation) && extruder.extruding == extruder.last_extruding && !color_moved) || ( extruder.extruding == false && extruder.last_extruding == false)) {
-          // collinear and extrusion state has not changed so we can just change the current point.
-          active_buffer->data().end()[-2].position = position;
-          active_buffer->data().end()[-1].position = position;
-        } else { // new point is not collinear with current path add new point
-          active_buffer->data().end()[-1] = {position, {0.0, 1.0, 0.0}, {extrude_color, extruder.extruding}};
-          active_buffer->add_vertex(active_buffer->cdata().back());
-        }
-        extruder.last_position = position;
-        extruder.last_extruding = extruder.extruding;
-      }
-
-    } else { // need to change geometry buffer
-      if (active_buffer == nullptr) {
-        auto buffer = renderer::Buffer<renderer::vertex_data_t>::create();
-        buffer->data().reserve(renderer::MAX_BUFFER_SIZE);
-        buffer->m_geometry_type = renderer::GeometryPrimitive::LINE_STRIP_ADJACENCY;
-        buffer->data().push_back({position, {0.0, 1.0, 0.0}, {extrude_color, 0.0}});
-        active_mesh->buffer_vector<renderer::vertex_data_t>().push_back(buffer);
-        active_buffer = buffer;
-        extruder.last_extrusion_check = position;
-      } else {
-        renderer::vertex_data_t last_vertex = active_buffer->cdata().back();
-        auto buffer = renderer::Buffer<renderer::vertex_data_t>::create();
-        buffer->data().reserve(renderer::MAX_BUFFER_SIZE);
-        buffer->m_geometry_type = renderer::GeometryPrimitive::LINE_STRIP_ADJACENCY;
-        buffer->add_vertex(last_vertex);
-        buffer->add_vertex({position, {0.0, 1.0, 0.0}, {extrude_color, extruder.extruding}});
-        buffer->add_vertex(buffer->cdata().back());
-
-        active_buffer = buffer;
-        active_mesh->buffer_vector<renderer::vertex_data_t>().push_back(buffer);
-      }
-      // extra dummy verticies for line strip adjacency
-      active_buffer->add_vertex(active_buffer->cdata().back());
-      active_buffer->add_vertex(active_buffer->cdata().back());
-      extruder.last_position = position;
-    }
+    extend_trail(extruder, position, state.color);
     extruder.position = raw;   // Marlin's position, which update() reads back for the printer model
+  }
+
+  // The laser or spindle marks the work at the tool position: a mark in the surface (engraving, or a spindle
+  // cutting part way down), or a cut right through the sheet
+  if (hotend_index == 0 && Cutter::present()) {
+    float power = 0, thickness = 0;
+    const bool on = Cutter::cutting(power) || (!Cutter::is_laser() && Cutter::level() > 0);
+    const bool sheet = Cutter::sheet(thickness);
+    const float surface = sheet ? thickness : 0.0f;
+    const float depth = on ? Cutter::cut_depth(glm::vec3(sim_pos)) : 0.0f;
+    const bool through = on && sheet && depth >= thickness;
+    const bool marking = on && !through && (Cutter::is_laser() || depth > 0);
+
+    // The laser works at its offset from the nozzle. A trail hangs its thickness below the point, so a mark is lifted to sit on the surface.
+    const glm::vec3 at = glm::vec3(sim_pos) + Cutter::offset();
+    const glm::vec4 mark_at = trail_position(machine.type, { at.x, at.y, surface + mark_thickness + 0.02f, 0.0f }),
+                    through_at = trail_position(machine.type, { at.x, at.y, surface + 0.05f, 0.0f });
+    const glm::vec3 color = burn_color(depth, surface > 0 ? surface : 4.0f);
+
+    // A laser that fired in one spot (a dwell) burned a spot there: draw a short dash across it
+    glm::vec3 spot; float spot_depth;
+    while (Cutter::next_dwell(dwell_seen, spot, spot_depth)) {
+      const bool spot_through = sheet && spot_depth >= thickness;
+      Extrusion& trail = spot_through ? through_trail : cut_trail;
+      const float z = spot_through ? surface + 0.05f : surface + mark_thickness + 0.02f;
+      const glm::vec3 spot_color = spot_through ? through_color : burn_color(spot_depth, surface > 0 ? surface : 4.0f);
+      trail.extruding = false;
+      extend_trail(trail, trail_position(machine.type, { spot.x - 0.4f, spot.y, z, 0.0f }), spot_color);
+      trail.extruding = true;
+      const glm::vec4 end = trail_position(machine.type, { spot.x + 0.4f, spot.y, z, 0.0f });
+      extend_trail(trail, end, spot_color);
+      trail.extruding = false;
+      trail.position = end;
+    }
+
+    if (mark_at != cut_trail.position || marking != cut_trail.extruding) {
+      cut_trail.extruding = marking;
+      extend_trail(cut_trail, mark_at, color);
+      cut_trail.position = mark_at;
+    }
+    if (through_at != through_trail.position || through != through_trail.extruding) {
+      through_trail.extruding = through;
+      extend_trail(through_trail, through_at, through_color);
+      through_trail.position = through_at;
+    }
+  }
+}
+
+// Add a point to a trail. trail.extruding (the stretch up to here is drawn) and the color are already decided.
+void Visualisation::extend_trail(Extrusion& extruder, const glm::vec4 position, const glm::vec3 extrude_color) {
+  auto active_mesh = renderer::get_mesh_by_id(extruder.mesh);
+  if (!active_mesh) return;
+  auto active_buffer = active_mesh->buffer<renderer::vertex_data_t>();
+
+  if (active_buffer != nullptr && active_buffer->size() > 1 && active_buffer->size() < renderer::MAX_BUFFER_SIZE) {
+
+    if (glm::length(glm::vec3(position) - glm::vec3(extruder.last_position)) > m_config.extrusion_segment_minimum_length) { // smooth out the path so the model renders with less geometry, rendering each individual step hurts the fps
+      // A color is stored per vertex and blends between vertices, so a straight run whose color keeps changing (a mixing
+      // extruder following a gradient) needs a new vertex each time the color has moved a visible amount
+      const glm::vec4& last_color = active_buffer->cdata().end()[-2].color;
+      const bool color_moved = extruder.extruding && glm::length(extrude_color - glm::vec3(last_color)) > 0.08f;
+      if ((points_are_collinear(position, active_buffer->cdata().end()[-3].position, active_buffer->cdata().end()[-2].position, m_config.extrusion_segment_collinearity_max_deviation) && extruder.extruding == extruder.last_extruding && !color_moved) || ( extruder.extruding == false && extruder.last_extruding == false)) {
+        // collinear and extrusion state has not changed so we can just change the current point.
+        active_buffer->data().end()[-2].position = position;
+        active_buffer->data().end()[-1].position = position;
+      } else { // new point is not collinear with current path add new point
+        active_buffer->data().end()[-1] = {position, {0.0, 1.0, 0.0}, {extrude_color, extruder.extruding}};
+        active_buffer->add_vertex(active_buffer->cdata().back());
+      }
+      extruder.last_position = position;
+      extruder.last_extruding = extruder.extruding;
+    }
+
+  } else { // need to change geometry buffer
+    if (active_buffer == nullptr) {
+      auto buffer = renderer::Buffer<renderer::vertex_data_t>::create();
+      buffer->data().reserve(renderer::MAX_BUFFER_SIZE);
+      buffer->m_geometry_type = renderer::GeometryPrimitive::LINE_STRIP_ADJACENCY;
+      buffer->data().push_back({position, {0.0, 1.0, 0.0}, {extrude_color, 0.0}});
+      active_mesh->buffer_vector<renderer::vertex_data_t>().push_back(buffer);
+      active_buffer = buffer;
+      extruder.last_extrusion_check = position;
+    } else {
+      renderer::vertex_data_t last_vertex = active_buffer->cdata().back();
+      auto buffer = renderer::Buffer<renderer::vertex_data_t>::create();
+      buffer->data().reserve(renderer::MAX_BUFFER_SIZE);
+      buffer->m_geometry_type = renderer::GeometryPrimitive::LINE_STRIP_ADJACENCY;
+      buffer->add_vertex(last_vertex);
+      buffer->add_vertex({position, {0.0, 1.0, 0.0}, {extrude_color, extruder.extruding}});
+      buffer->add_vertex(buffer->cdata().back());
+
+      active_buffer = buffer;
+      active_mesh->buffer_vector<renderer::vertex_data_t>().push_back(buffer);
+    }
+    // extra dummy verticies for line strip adjacency
+    active_buffer->add_vertex(active_buffer->cdata().back());
+    active_buffer->add_vertex(active_buffer->cdata().back());
+    extruder.last_position = position;
   }
 }
 
@@ -744,16 +969,22 @@ void Visualisation::ui_viewport_menu_callback(UiWindow*) {
         for (auto& ext : extrusion) {
           ext.is_visible = false;
         }
+        cut_trail.is_visible = false;
+        through_trail.is_visible = false;
       }
       if (ImGui::MenuItem("Show All")) {
         for (auto& ext : extrusion) {
           ext.is_visible = true;
         }
+        cut_trail.is_visible = true;
+        through_trail.is_visible = true;
       }
       if (ImGui::MenuItem("Clear Bed")) {
         for (auto& ext : extrusion) {
           ext.should_clear = true;
         }
+        cut_trail.should_clear = true;
+        through_trail.should_clear = true;
       }
       if (ImGui::BeginMenu("Visible")) {
         size_t count = 0;
@@ -765,6 +996,10 @@ void Visualisation::ui_viewport_menu_callback(UiWindow*) {
             extruder.is_visible = vis;
           }
           ++count;
+        }
+        if (Cutter::present()) {
+          bool vis = cut_trail.is_visible;
+          if (ImGui::Checkbox(Cutter::is_laser() ? "Laser Burns" : "Spindle Cuts", &vis)) cut_trail.is_visible = through_trail.is_visible = vis;
         }
         ImGui::EndMenu();
       }
