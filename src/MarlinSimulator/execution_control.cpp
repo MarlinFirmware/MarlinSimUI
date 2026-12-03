@@ -182,10 +182,15 @@ void Kernel::yield() {
       TimeControl::addTicks(TimeControl::nanosToTicks(100));
       return;
     }
-    auto max_yield = isr_stack.back()->next_interrupt(TimeControl::frequency);
+    KernelTimer &thread = *isr_stack.back();
+    // A thread that has run past its next cycle (e.g., in a delay) starts its cycle over from now.
+    // Otherwise time would be turned back to the missed cycle and a safe_delay() would run short.
+    const uint64_t now = TimeControl::getTicks();
+    if (thread.next_interrupt(TimeControl::frequency) < now) thread.source_offset = now;
+    auto max_yield = thread.next_interrupt(TimeControl::frequency);
     if (!execute_loop(max_yield)) { // dont wait longer than this threads exec period
       TimeControl::setTicks(max_yield);
-      isr_stack.back()->source_offset = max_yield; // there was nothing to run, and we now overrun our next cycle.
+      thread.source_offset = max_yield; // there was nothing to run, and we now overrun our next cycle.
     }
   }
 }
