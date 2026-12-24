@@ -332,8 +332,10 @@ void ST7920Device::ui_widget() {
   call_count++;
   bool popout_begin = false;
 
+  // The screen, under one row for each checkbox
+  constexpr int option_rows = 3;
   auto size = ImGui::GetContentRegionAvail();
-  size.y = ((size.x / (width / (float)height)) * !render_popout) + 60;
+  size.y = ((size.x / (width / (float)height)) * !render_popout) + option_rows * ImGui::GetFrameHeightWithSpacing() + 14;
 
   if (ImGui::BeginChild("ST7920Device", size)) {
     ImGui::GetCurrentWindow()->ScrollMax.y = 1.0f; // disable window scroll
