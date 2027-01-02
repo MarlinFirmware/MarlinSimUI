@@ -101,7 +101,7 @@ void ST7920Device::process_command(Command cmd) {
         coordinate_index = 0;
         coordinate[1] *= 2;
         if (coordinate[1] >= 128 / 8) {
-          coordinate[1] = 0;
+          coordinate[1] -= 128 / 8;         // Keep the column, for a write that starts part way along
           coordinate[0] += 32;
         }
       }
